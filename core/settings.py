@@ -2,15 +2,19 @@ import os
 import sys
 from importlib.util import find_spec
 from pathlib import Path
-import pymysql
 from dotenv import load_dotenv
 
-pymysql.install_as_MySQLdb()
 load_dotenv()
 
-# Evitar comprobación de versión de MySQL (permite usar MySQL 8.0 con Django 6.1)
-import django.db.backends.base.base
-django.db.backends.base.base.BaseDatabaseWrapper.check_database_version_supported = lambda self: None
+# MySQL solo se usa si DJANGO_USE_SQLITE=False; con SQLite no hace falta pymysql
+try:
+    import pymysql
+    pymysql.install_as_MySQLdb()
+    # Evitar comprobación de versión de MySQL (permite usar MySQL 8.0 con Django 6.x)
+    import django.db.backends.base.base
+    django.db.backends.base.base.BaseDatabaseWrapper.check_database_version_supported = lambda self: None
+except ImportError:
+    pass
 
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -24,23 +28,28 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 #   DJANGO_DEBUG=True
 DEBUG = os.getenv('DJANGO_DEBUG', 'False').lower() == 'true'
 
-# La clave secreta sale del .env. Solo en desarrollo se permite una de respaldo.
+# La clave secreta sale de variables de entorno (.env en local, Environment en Render).
 SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', '')
 if not SECRET_KEY:
     if DEBUG:
         SECRET_KEY = 'django-insecure-solo-para-desarrollo-local'
     else:
         raise RuntimeError(
-            'Falta DJANGO_SECRET_KEY en el archivo .env (obligatoria con DEBUG=False).'
+            'Falta DJANGO_SECRET_KEY (en .env en local, o en Environment en Render).'
         )
 
-# Hosts permitidos, separados por coma en el .env:
+# Hosts permitidos, separados por coma:
 #   DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1,midominio.com
 ALLOWED_HOSTS = [
     h.strip()
     for h in os.getenv('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
     if h.strip()
 ]
+
+# Render define esta variable automáticamente
+RENDER_EXTERNAL_HOSTNAME = os.getenv('RENDER_EXTERNAL_HOSTNAME')
+if RENDER_EXTERNAL_HOSTNAME and RENDER_EXTERNAL_HOSTNAME not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
 
 CSRF_TRUSTED_ORIGINS = [
     'http://localhost:8000',
@@ -49,13 +58,19 @@ CSRF_TRUSTED_ORIGINS = [
     'http://localhost',
     'http://127.0.0.1',
 ]
+if RENDER_EXTERNAL_HOSTNAME:
+    CSRF_TRUSTED_ORIGINS.append(f'https://{RENDER_EXTERNAL_HOSTNAME}')
+    # Render recibe el HTTPS y le pasa HTTP a Django: hay que decirle que confíe
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 CSRF_COOKIE_HTTPONLY = False
 CSRF_COOKIE_SAMESITE = 'Lax'
 SESSION_COOKIE_SAMESITE = 'Lax'
 SESSION_COOKIE_HTTPONLY = True
 
-# Si algún día sirves el sistema con HTTPS, pon DJANGO_USE_HTTPS=True en el .env
+# Si sirves el sistema con HTTPS propio, pon DJANGO_USE_HTTPS=True
 if os.getenv('DJANGO_USE_HTTPS', 'False').lower() == 'true':
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
@@ -89,13 +104,12 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'app.middleware.LoginRequiredMiddleware',  # exige sesión en todas las rutas (crear app/middleware.py)
+    'app.middleware.LoginRequiredMiddleware',  # exige sesión en todas las rutas
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
-# WhiteNoise sirve los estáticos con DEBUG=False. Se activa solo si está instalado:
-#   pip install whitenoise
+# WhiteNoise sirve los estáticos con DEBUG=False. Se activa solo si está instalado.
 if find_spec('whitenoise') is not None:
     MIDDLEWARE.insert(
         MIDDLEWARE.index('django.middleware.security.SecurityMiddleware') + 1,
@@ -129,18 +143,22 @@ TEMPLATES = [
 WSGI_APPLICATION = 'core.wsgi.application'
 
 
+# ---------------------------------------------------------------------------
 # Database
-# https://docs.djangoproject.com/en/6.1/ref/settings/#databases
+# ---------------------------------------------------------------------------
 
 USAR_TESTS = 'test' in sys.argv
-USAR_SQLITE = USAR_TESTS or os.getenv('DJANGO_USE_SQLITE', 'False').lower() == 'true'
+USAR_SQLITE = USAR_TESTS or os.getenv('DJANGO_USE_SQLITE', 'True').lower() == 'true'
 
 if USAR_SQLITE:
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
             # En memoria solo para los tests; para desarrollo, un archivo real
-            'NAME': ':memory:' if USAR_TESTS else BASE_DIR / 'db.sqlite3',
+            'NAME': ':memory:' if USAR_TESTS else os.getenv(
+                'DJANGO_SQLITE_PATH',
+                BASE_DIR / 'db.sqlite3',
+            ),
         }
     }
 else:
@@ -152,7 +170,7 @@ else:
             'PASSWORD': os.getenv('DB_PASSWORD', ''),
             'HOST': os.getenv('DB_HOST', 'localhost'),
             'PORT': os.getenv('DB_PORT', '3306'),
-            'CONN_MAX_AGE': 60,           # reutiliza la conexión (~40 ms menos por petición)
+            'CONN_MAX_AGE': 60,
             'CONN_HEALTH_CHECKS': True,
             'OPTIONS': {
                 'charset': 'utf8mb4',
@@ -163,54 +181,44 @@ else:
 
 
 # Password validation
-# https://docs.djangoproject.com/en/6.1/ref/settings/#auth-password-validators
-
 AUTH_PASSWORD_VALIDATORS = [
-    {
-        'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
-    },
-    {
-        'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
-    },
-    {
-        'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
-    },
-    {
-        'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
-    },
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
 ]
 
 
 # Internationalization
-# https://docs.djangoproject.com/en/6.1/topics/i18n/
-
 LANGUAGE_CODE = 'es-co'
-
 TIME_ZONE = 'America/Bogota'
-
 USE_I18N = True
-
 USE_TZ = True
 
 
+# ---------------------------------------------------------------------------
 # Static files (CSS, JavaScript, Images)
-# https://docs.djangoproject.com/en/6.1/howto/static-files/
-
+# ---------------------------------------------------------------------------
 STATIC_URL = 'static/'
 STATICFILES_DIRS = [
     BASE_DIR / 'static',
 ]
 STATIC_ROOT = BASE_DIR / 'staticfiles'   # destino de: python manage.py collectstatic
 
+if find_spec('whitenoise') is not None:
+    STORAGES = {
+        'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+        'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
+    }
 
+
+# ---------------------------------------------------------------------------
 # Email
-# https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
-
+# ---------------------------------------------------------------------------
 EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '')
 EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '')
 
 if EMAIL_HOST_USER and EMAIL_HOST_PASSWORD:
-    # Envío real por Gmail
     EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
     EMAIL_HOST = 'smtp.gmail.com'
     EMAIL_PORT = 587
@@ -223,6 +231,11 @@ else:
     DEFAULT_FROM_EMAIL = 'no-reply@cysltda.com'
 
 AUTH_USER_MODEL = 'usuarios.Usuario'
+
+MIGRATION_MODULES = {
+    'app': None,
+    'usuarios': None,
+}
 
 MEDIA_URL = 'media/'
 MEDIA_ROOT = BASE_DIR / 'media'
